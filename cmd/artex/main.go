@@ -109,20 +109,6 @@ func flagWasSet(name string) bool {
 }
 
 func run() int {
-	// Subcommands: `artex scan` and `artex report` are a thin CLI client over a
-	// running server. Everything else falls through to the server's own flags so
-	// the existing `artex` behaviour is unchanged.
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "scan":
-			return runScan(os.Args[2:])
-		case "report":
-			return runReport(os.Args[2:])
-		case "help":
-			fmt.Print(scanUsage)
-			return 0
-		}
-	}
 	var (
 		addr    = flag.String("addr", "127.0.0.1:8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "runtime data directory: traffic index, task files, transcripts (default: data/ next to the executable)")
