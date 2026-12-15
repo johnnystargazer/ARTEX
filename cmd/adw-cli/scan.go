@@ -1,0 +1,654 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/publicsuffix"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/server"
+)
+
+// ---------------------------------------------------------------------------
+// `adw-cli scan` / `adw-cli report`: drive the assessment engine in-process.
+//
+// The CLI boots the same server runtime the web application uses (stores,
+// planner/worker engine, sandbox runner client) but skips the HTTP listener and
+// web-facing background services. Every invariant (scope snapshot, egress
+// allowlist, graph, approvals) stays in the server code.
+// ---------------------------------------------------------------------------
+
+const (
+	cliName    = "adw-cli"
+	defaultOut = "adw-report.json"
+)
+
+const scanUsage = `Usage:
+  adw-cli scan --target <url|host> [flags]
+  adw-cli report --task <id> [flags]
+
+adw-cli runs the assessment engine in-process: the same server code, without
+starting the web application. Workers run locally in this process (no
+artex-runner / worker containers) and PostgreSQL is embedded (data under
+data/embedded-pg), so no external database is required. Set ADW_PG_MODE=external
+to connect to ARTEX_PG_* / ARTEX_PG_DSN instead.
+
+adw-cli scan creates a task for the target, waits for the assessment to settle and
+writes a machine-readable report (default: adw-report.json).
+
+scan flags:
+  --target <url|host>   target to assess (required; scheme optional)
+  --goal <text>         task goal (default: a non-destructive assessment of the target)
+  --description <text>  task description (default: "Security assessment of <host>")
+  --name <text>         task name (default: the target host)
+  --company <name>      company that owns the scope (default: the registrable domain)
+  --scope <value>       extra scope entry, repeatable (domain, IP or CIDR)
+  --llm-provider <p>    LLM provider/format: anthropic | openai | openai-responses |
+                        ollama | bedrock-gateway
+                        (default $ADW_LLM_PROVIDER; omitted = keep the active LLM)
+  --llm-model <id>      LLM model id (default $ADW_LLM_MODEL; omitted = keep the
+                        active model for the same provider)
+  --llm-base-url <url>  optional LLM endpoint override (default $ADW_LLM_BASE_URL)
+  --llm-api-key <key>   optional LLM API key (default $ADW_LLM_API_KEY, then the
+                        provider's usual OPENAI_API_KEY / ANTHROPIC_API_KEY)
+  --out <path>          report output path; "-" writes to stdout (default adw-report.json)
+  --format <json|md>    report format (default json)
+  --subsets-dir <dir>   directory for per-host/subdomain subset reports
+                        (default: <out base>.subsets next to the report; skipped
+                        when --out -)
+  --auto-approve        accept approval requests automatically (default true)
+  --seed-first-intent   start with one seed intent right away (default true)
+  --coverage            enable the coverage feature (default true)
+  --task-timeout <sec>  server-side task wall-clock budget, 0 = none (default 0)
+  --wait                wait for the task to settle (default true)
+  --poll <duration>     polling interval (default 10s)
+  --stall-after <dur>   stop waiting after this long without activity (default 30m)
+  --timeout <duration>  overall wait limit, 0 = none (default 0)
+  --quiet               suppress progress output on stderr
+
+report flags:
+  --task <id>           task id to export (required)
+  --out <path>          output path; "-" writes to stdout (default adw-report.json)
+  --format <json|md>    report format (default json)
+  --subsets-dir <dir>   directory for per-host/subdomain subset reports
+                        (default: <out base>.subsets next to the report; skipped
+                        when --out -)
+`
+
+// stringList is a repeatable string flag (--scope a --scope b).
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// targetInfo is the parsed --target.
+type targetInfo struct {
+	Raw  string
+	Host string
+	Root string // registrable domain (eTLD+1), or Host when it is an IP
+	IsIP bool
+}
+
+func parseTarget(raw string) (targetInfo, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return targetInfo{}, errors.New("--target is required")
+	}
+	cand := raw
+	if !strings.Contains(cand, "://") {
+		cand = "https://" + cand
+	}
+	u, err := url.Parse(cand)
+	if err != nil || u.Hostname() == "" {
+		return targetInfo{}, fmt.Errorf("invalid target %q", raw)
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	info := targetInfo{Raw: raw, Host: host, Root: host}
+	if net.ParseIP(host) != nil {
+		info.IsIP = true
+		return info, nil
+	}
+	if root, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && root != "" {
+		info.Root = root
+	}
+	return info, nil
+}
+
+// defaultScope is the scope entry the target itself implies: a domain rule on
+// the registrable domain (which also covers its subdomains), or an IP rule.
+func defaultScope(t targetInfo) db.ScopeInput {
+	if t.IsIP {
+		return db.ScopeInput{Kind: "ip", Value: t.Host}
+	}
+	return db.ScopeInput{Kind: "domain", Value: t.Root}
+}
+
+// llmPlan is the resolved LLM configuration to apply before creating a task.
+type llmPlan struct {
+	Apply    bool
+	Provider string
+	Model    string
+	BaseURL  string
+	APIKey   string
+}
+
+// resolveLLMPlan resolves --llm-provider / --llm-model (plus the optional
+// endpoint and key) against the runtime's current LLM status:
+//   - no LLM flags at all: no-op (keep the active LLM);
+//   - provider omitted: inherit the current provider (error when none is set);
+//   - model/base URL omitted for the same provider: inherit them;
+//   - unchanged selection with no new key: no-op;
+//   - otherwise: apply the resolved settings.
+func resolveLLMPlan(cur server.LLMStatus, opts scanOptions, envKey func(provider string) string) (llmPlan, error) {
+	provider := strings.TrimSpace(opts.llmProvider)
+	model := strings.TrimSpace(opts.llmModel)
+	baseURL := strings.TrimSpace(opts.llmBaseURL)
+	apiKey := strings.TrimSpace(opts.llmAPIKey)
+	if provider == "" && model == "" && baseURL == "" && apiKey == "" {
+		return llmPlan{}, nil
+	}
+	if provider == "" {
+		if !cur.Configured || cur.Provider == "" {
+			return llmPlan{}, errors.New("--llm-provider is required: no LLM is configured yet")
+		}
+		provider = cur.Provider
+	}
+	sameProvider := strings.EqualFold(provider, cur.Provider)
+	if model == "" && sameProvider {
+		model = cur.Model
+	}
+	if baseURL == "" && sameProvider {
+		baseURL = cur.BaseURL
+	}
+	if apiKey == "" && envKey != nil {
+		apiKey = envKey(provider)
+	}
+	if cur.Configured && sameProvider && model == cur.Model && baseURL == cur.BaseURL && apiKey == "" {
+		return llmPlan{}, nil
+	}
+	return llmPlan{Apply: true, Provider: provider, Model: model, BaseURL: baseURL, APIKey: apiKey}, nil
+}
+
+// captureLLMEnvKeys reads the conventional provider API key variables before
+// the runtime scrubs secrets from the process environment.
+func captureLLMEnvKeys() func(provider string) string {
+	openai := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	anthropic := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+	return func(provider string) string {
+		switch strings.ToLower(strings.TrimSpace(provider)) {
+		case "anthropic":
+			return anthropic
+		case "openai", "openai-responses":
+			return openai
+		default:
+			return ""
+		}
+	}
+}
+
+func applyLLMPlan(srv *server.Server, plan llmPlan, progress func(string, ...any)) error {
+	if !plan.Apply {
+		return nil
+	}
+	provider, model, err := srv.ConfigureLLM(plan.Provider, plan.Model, plan.BaseURL, plan.APIKey)
+	if err != nil {
+		if strings.Contains(err.Error(), "api_key required") {
+			return fmt.Errorf("%w (pass --llm-api-key or export the provider's API key)", err)
+		}
+		return err
+	}
+	progress("llm configured: %s / %s", provider, model)
+	return nil
+}
+
+type scanOptions struct {
+	target      string
+	goal        string
+	description string
+	name        string
+	company     string
+	scopes      stringList
+	llmProvider string
+	llmModel    string
+	llmBaseURL  string
+	llmAPIKey   string
+	out         string
+	format      string
+	subsetsDir  string
+	autoApprove bool
+	wait        bool
+	seedFirst   bool
+	coverage    bool
+	taskTimeout int
+	poll        time.Duration
+	stallAfter  time.Duration
+	timeout     time.Duration
+	quiet       bool
+}
+
+func defaultGoal(target string) string {
+	return "Perform an authorized, non-destructive security assessment of " + target +
+		" and report confirmed findings with reproducible evidence. Stay within the declared target scope."
+}
+
+func runScan(args []string) int {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {}
+	opts := scanOptions{}
+	fs.StringVar(&opts.target, "target", "", "target URL or host to assess (required)")
+	fs.StringVar(&opts.goal, "goal", "", "task goal")
+	fs.StringVar(&opts.description, "description", "", "task description")
+	fs.StringVar(&opts.name, "name", "", "task name")
+	fs.StringVar(&opts.company, "company", "", "company that owns the scope")
+	fs.Var(&opts.scopes, "scope", "extra scope entry (domain, IP or CIDR); repeatable")
+	fs.StringVar(&opts.llmProvider, "llm-provider", os.Getenv("ADW_LLM_PROVIDER"), "LLM provider/format for this scan")
+	fs.StringVar(&opts.llmModel, "llm-model", os.Getenv("ADW_LLM_MODEL"), "LLM model id for this scan")
+	fs.StringVar(&opts.llmBaseURL, "llm-base-url", os.Getenv("ADW_LLM_BASE_URL"), "optional LLM endpoint override")
+	fs.StringVar(&opts.llmAPIKey, "llm-api-key", os.Getenv("ADW_LLM_API_KEY"), "optional LLM API key")
+	fs.StringVar(&opts.out, "out", defaultOut, "report output path, - for stdout")
+	fs.StringVar(&opts.format, "format", "json", "report format: json or md")
+	fs.StringVar(&opts.subsetsDir, "subsets-dir", "", "directory for per-host subset reports (default: <out base>.subsets)")
+	fs.BoolVar(&opts.autoApprove, "auto-approve", true, "accept approval requests automatically")
+	fs.BoolVar(&opts.wait, "wait", true, "wait for the task to settle")
+	fs.BoolVar(&opts.seedFirst, "seed-first-intent", true, "start with one seed intent")
+	fs.BoolVar(&opts.coverage, "coverage", true, "enable the coverage feature")
+	fs.IntVar(&opts.taskTimeout, "task-timeout", 0, "server-side task wall-clock budget in seconds")
+	fs.DurationVar(&opts.poll, "poll", 10*time.Second, "polling interval")
+	fs.DurationVar(&opts.stallAfter, "stall-after", 30*time.Minute, "stop waiting after this long without activity")
+	fs.DurationVar(&opts.timeout, "timeout", 0, "overall wait limit, 0 = none")
+	fs.BoolVar(&opts.quiet, "quiet", false, "suppress progress output")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(os.Stdout, scanUsage)
+			return 0
+		}
+		return 2
+	}
+
+	ti, err := parseTarget(opts.target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+":", err)
+		return 2
+	}
+	if opts.goal == "" {
+		opts.goal = defaultGoal(opts.target)
+	}
+	if opts.description == "" {
+		opts.description = "Security assessment of " + ti.Host
+	}
+	if opts.name == "" {
+		opts.name = ti.Host
+	}
+	if opts.company == "" {
+		opts.company = ti.Root
+	}
+	if opts.poll <= 0 {
+		opts.poll = time.Second
+	}
+
+	progress := func(format string, a ...any) {
+		if !opts.quiet {
+			fmt.Fprintf(os.Stderr, cliName+": "+format+"\n", a...)
+		}
+	}
+
+	envKey := captureLLMEnvKeys()
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, shutdown := shutdownContext(sigCtx)
+	defer shutdown(agent.AbortShutdown)
+
+	pg, err := startEmbeddedPGForCLI()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": embedded postgres failed:", err)
+		return 1
+	}
+	if pg != nil {
+		defer pg.stop()
+	}
+
+	rt, err := startRuntime(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": start runtime failed:", err)
+		return 1
+	}
+	defer rt.Close()
+	srv := rt.srv
+
+	// LLM selection: resolve against the active configuration, apply only when
+	// the request changes it.
+	plan, err := resolveLLMPlan(srv.LLMStatus(), opts, envKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": llm selection failed:", err)
+		return 2
+	}
+	if err := applyLLMPlan(srv, plan, progress); err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": configure llm failed:", err)
+		return 1
+	}
+
+	// Scope: the target-derived entry plus any explicit --scope values.
+	scope := []db.ScopeInput{defaultScope(ti)}
+	for _, s := range opts.scopes {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		scope = append(scope, db.ScopeInput{Value: s})
+	}
+
+	companyID, err := srv.EnsureCompanyScope(opts.company, scope, "adw-cli scan auto-provisioned scope")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": company/scope setup failed:", err)
+		return 1
+	}
+	progress("company %q (id %d) scope ready", opts.company, companyID)
+
+	taskID, err := srv.CreateScanTask(ctx, server.ScanTaskRequest{
+		Name:            opts.name,
+		Description:     opts.description,
+		Goal:            opts.goal,
+		CompanyIDs:      []int64{companyID},
+		TimeoutSeconds:  opts.taskTimeout,
+		AutoApprove:     opts.autoApprove,
+		SeedFirstIntent: opts.seedFirst,
+		CoverageEnabled: opts.coverage,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": create task failed:", err)
+		return 1
+	}
+	if taskID == "" {
+		fmt.Fprintln(os.Stderr, cliName+": create task returned no id")
+		return 1
+	}
+	progress("created task %s (auto-approve=%v)", taskID, opts.autoApprove)
+	if opts.out == "-" {
+		// Keep stdout clean for the report body when writing to stdout.
+		progress("task id: %s", taskID)
+	} else {
+		fmt.Printf("%s\n", taskID)
+	}
+
+	if !opts.wait {
+		return 0
+	}
+
+	view := func(ctx context.Context) (server.ScanTaskView, error) {
+		return srv.ScanTaskView(ctx, taskID)
+	}
+	status, reason, waitErr := waitForTask(ctx, view, opts, progress)
+	if waitErr != nil {
+		if !errors.Is(waitErr, context.Canceled) {
+			fmt.Fprintln(os.Stderr, cliName+": wait failed:", waitErr)
+		}
+		return 1
+	}
+	if reason != "" {
+		progress("task %s settled: status=%s (%s)", taskID, status, reason)
+	} else {
+		progress("task %s finished: status=%s", taskID, status)
+	}
+
+	outPath := opts.out
+	var data []byte
+	if strings.EqualFold(opts.format, "json") {
+		data, err = srv.JSONReport(ctx, taskID)
+	} else {
+		data, err = srv.MarkdownReport(ctx, taskID)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": fetch report failed:", err)
+		return 1
+	}
+	if err := writeOutput(outPath, data); err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": write report failed:", err)
+		return 1
+	}
+	if strings.EqualFold(opts.format, "json") {
+		var doc struct {
+			Task    struct{ ID, Status string } `json:"task"`
+			Summary struct {
+				Findings int `json:"findings"`
+				Assets   int `json:"assets"`
+				Facts    int `json:"facts"`
+			} `json:"summary"`
+		}
+		if json.Unmarshal(data, &doc) == nil {
+			progress("report: task %s status=%s findings=%d assets=%d facts=%d → %s",
+				doc.Task.ID, doc.Task.Status, doc.Summary.Findings, doc.Summary.Assets, doc.Summary.Facts, outPath)
+		}
+	} else {
+		progress("report written to %s", outPath)
+	}
+	if err := writeSubsetReports(ctx, srv, taskID, opts.format, outPath, opts.subsetsDir, progress); err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": write subset reports failed:", err)
+		return 1
+	}
+	return 0
+}
+
+func waitForTask(ctx context.Context, fetch func(context.Context) (server.ScanTaskView, error), opts scanOptions, progress func(string, ...any)) (string, string, error) {
+	var deadline time.Time
+	if opts.timeout > 0 {
+		deadline = time.Now().Add(opts.timeout)
+	}
+	start := time.Now()
+	parked := 0
+	lastActivity := int64(-1)
+	lastChange := time.Now()
+	lastLogged := time.Time{}
+
+	for {
+		t, err := fetch(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if isTerminalTaskStatus(t.Status) {
+			return t.Status, "", nil
+		}
+		if t.LastActivity != lastActivity {
+			lastActivity = t.LastActivity
+			lastChange = time.Now()
+		}
+		// A planner parked in "waiting" with no next check and nothing in flight
+		// has no future work to schedule. Require two consecutive observations so
+		// a transient between-round state is not mistaken for completion.
+		if t.Planning != nil && t.Planning.State == "waiting" && t.Planning.NextCheckAt == nil && t.InFlight == 0 {
+			parked++
+			if parked >= 2 {
+				return t.Status, "planner parked (waiting, nothing in flight)", nil
+			}
+		} else {
+			parked = 0
+		}
+		if opts.stallAfter > 0 && t.InFlight == 0 &&
+			time.Since(lastChange) > opts.stallAfter && time.Since(start) > opts.stallAfter {
+			return t.Status, fmt.Sprintf("no activity for %s", opts.stallAfter), nil
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return t.Status, fmt.Sprintf("overall timeout after %s", opts.timeout), nil
+		}
+		if progress != nil && time.Since(lastLogged) >= 30*time.Second {
+			state := "-"
+			if t.Planning != nil {
+				state = t.Planning.State
+			}
+			progress("task %s status=%s planning=%s in_flight=%d", t.ID, t.Status, state, t.InFlight)
+			lastLogged = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return t.Status, "interrupted", ctx.Err()
+		case <-time.After(opts.poll):
+		}
+	}
+}
+
+func isTerminalTaskStatus(s string) bool {
+	return s == "done" || s == "failed" || s == "timeout"
+}
+
+func writeOutput(path string, data []byte) error {
+	if path == "-" || path == "" {
+		_, err := os.Stdout.Write(data)
+		return err
+	}
+	if dir := filepath.Dir(path); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+func runReport(args []string) int {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {}
+	var (
+		taskID     string
+		out        string
+		format     string
+		subsetsDir string
+	)
+	fs.StringVar(&taskID, "task", "", "task id to export (required)")
+	fs.StringVar(&out, "out", defaultOut, "output path, - for stdout")
+	fs.StringVar(&format, "format", "json", "report format: json or md")
+	fs.StringVar(&subsetsDir, "subsets-dir", "", "directory for per-host subset reports (default: <out base>.subsets)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(os.Stdout, scanUsage)
+			return 0
+		}
+		return 2
+	}
+	if strings.TrimSpace(taskID) == "" {
+		fmt.Fprintln(os.Stderr, cliName+": --task is required")
+		return 2
+	}
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, shutdown := shutdownContext(sigCtx)
+	defer shutdown(agent.AbortShutdown)
+
+	pg, err := startEmbeddedPGForCLI()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": embedded postgres failed:", err)
+		return 1
+	}
+	if pg != nil {
+		defer pg.stop()
+	}
+
+	rt, err := startRuntime(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": start runtime failed:", err)
+		return 1
+	}
+	defer rt.Close()
+
+	var data []byte
+	if strings.EqualFold(format, "json") {
+		data, err = rt.srv.JSONReport(ctx, taskID)
+	} else {
+		data, err = rt.srv.MarkdownReport(ctx, taskID)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, cliName+":", err)
+		return 1
+	}
+	if err := writeOutput(out, data); err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": write output failed:", err)
+		return 1
+	}
+	if out != "-" {
+		fmt.Fprintf(os.Stderr, cliName+": wrote %s\n", out)
+	}
+	progress := func(format string, a ...any) {
+		fmt.Fprintf(os.Stderr, cliName+": "+format+"\n", a...)
+	}
+	if err := writeSubsetReports(ctx, rt.srv, taskID, format, out, subsetsDir, progress); err != nil {
+		fmt.Fprintln(os.Stderr, cliName+": write subset reports failed:", err)
+		return 1
+	}
+	return 0
+}
+
+// sanitizeSubsetName turns a host into a safe report filename component.
+func sanitizeSubsetName(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	var b strings.Builder
+	for _, r := range host {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	name := strings.Trim(b.String(), "._-")
+	if name == "" {
+		return "subset"
+	}
+	return name
+}
+
+// writeSubsetReports writes one report per discovered host subset (domain,
+// subdomain or IP). The default directory is <out base>.subsets next to the
+// main report; when the main report goes to stdout and no --subsets-dir was
+// given, subset files are skipped.
+func writeSubsetReports(ctx context.Context, srv *server.Server, taskID, format, outPath, subsetsDir string, progress func(string, ...any)) error {
+	dir := strings.TrimSpace(subsetsDir)
+	if dir == "" {
+		if outPath == "-" || outPath == "" {
+			return nil
+		}
+		base := strings.TrimSuffix(filepath.Base(outPath), filepath.Ext(outPath))
+		dir = filepath.Join(filepath.Dir(outPath), base+".subsets")
+	}
+	reports, err := srv.SubsetReports(ctx, taskID, format)
+	if err != nil {
+		return err
+	}
+	ext := ".json"
+	if !strings.EqualFold(format, "json") {
+		ext = ".md"
+	}
+	used := map[string]int{}
+	for _, r := range reports {
+		name := sanitizeSubsetName(r.Host)
+		used[name]++
+		if used[name] > 1 {
+			name = fmt.Sprintf("%s-%d", name, used[name])
+		}
+		if err := writeOutput(filepath.Join(dir, name+ext), r.Data); err != nil {
+			return err
+		}
+	}
+	if progress != nil {
+		if len(reports) == 0 {
+			progress("subsets: no host subsets discovered")
+		} else {
+			progress("subsets: wrote %d report(s) to %s", len(reports), dir)
+		}
+	}
+	return nil
+}

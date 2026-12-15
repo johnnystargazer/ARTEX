@@ -83,6 +83,83 @@ docker compose logs artex | grep "Setup token"
 
 ---
 
+## CLI
+
+`adw-cli` runs the assessment engine from the command line without starting the web
+application. It embeds the server runtime (stores, planner/worker engine) and calls
+the same server code directly. Workers run locally in the `adw-cli` process (no
+`artex-runner`, no Docker worker containers) and PostgreSQL is embedded
+(`github.com/fergusstrange/embedded-postgres`): the database binaries, cache and
+persistent data live under `data/embedded-pg` next to the binary (the `/app/data`
+volume in the image), so no external database is required. The first run downloads
+the PostgreSQL binaries; later runs reuse the cache. Set `ADW_PG_MODE=external` to
+use `ARTEX_PG_*` / `ARTEX_PG_DSN` instead.
+
+Build it locally with `go build -o adw-cli ./cmd/adw-cli` (the image also ships it
+at `/app/adw-cli`):
+
+```bash
+adw-cli scan \
+  --target https://app.example.com/ \
+  --llm-provider openai-responses \
+  --llm-model gpt-6-sol \
+  --out report.json
+```
+
+`scan` selects the LLM provider/model, provisions the company scope derived from
+`--target` (the registrable domain, or an IP rule for an IP target; extra entries
+with `--scope`), creates the task with auto-approval enabled, waits for it to
+settle, and writes a JSON report. The task id is printed to stdout; progress goes
+to stderr.
+
+`--llm-provider` and `--llm-model` set the server's active LLM profile before the
+task is created (also read from `ADW_LLM_PROVIDER` / `ADW_LLM_MODEL`). With only
+`--llm-model` the current provider and endpoint are kept; when the provider changes,
+pass `--llm-base-url` and `--llm-api-key` (or export `OPENAI_API_KEY` /
+`ANTHROPIC_API_KEY`) as needed. Leaving both unset keeps the current LLM.
+
+Auto-approval means `target_gate: false` and `turbo: true` on the task: per-host
+target approvals and classic intercept asks are accepted automatically. It does
+**not** widen the egress allowlist — the scope provisioned from `--target` is still
+enforced by the sandbox proxy. Use `--auto-approve=false` to keep the interactive
+gates.
+
+Useful flags: `--goal`, `--description`, `--name`, `--company`, `--scope`
+(repeatable), `--format json|md`, `--out -` (stdout), `--wait=false` (create and
+return the task id), `--task-timeout`, `--poll`, `--stall-after`, `--timeout`,
+`--quiet`.
+
+In addition to the task-level report, `scan` and `report` write one report per
+discovered host subset (each domain, subdomain or IP in the task's assets) into
+`<out base>.subsets/` next to the report (override with `--subsets-dir`; skipped
+when `--out -`). Each subset report has the same shape plus a `subset` object
+(`host`, `asset_ids`, `asset_count`) and contains only that host's assets and the
+findings/facts that reference it.
+
+A standalone image is provided by `Dockerfile.adw-cli` (built on the runtime
+image so all bundled recon tools are available):
+
+```bash
+docker build -f Dockerfile.adw-cli -t adw-cli:local .
+docker run --rm -v adw-data:/app/data -v adw-keys:/app/keys adw-cli:local \
+  scan --target https://example.com --llm-provider openai-responses \
+  --llm-model gpt-6-sol --llm-api-key "$KEY" --out /app/data/report.json
+```
+
+Export an existing task at any time:
+
+```bash
+adw-cli report --task 4 --out report.json          # JSON
+adw-cli report --task 4 --format md --out report.md
+```
+
+The JSON report is also available from a running web server as
+`GET /api/report?task=<id>&format=json` (schema `adw.report/v1`): task metadata,
+summary counts, confirmed findings with proof-strength fields, assets, facts,
+coverage ledger and the task outcome.
+
+---
+
 ## Multi-provider workers
 
 In **System → LLM**, configure the profiles you want to use. In **System → Settings**,
